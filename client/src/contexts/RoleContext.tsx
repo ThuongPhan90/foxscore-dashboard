@@ -1,82 +1,110 @@
-/**
- * FoxScore UA Dashboard — Role-Based Access Control
- * 
- * Roles:
- * - Admin: Full control (view, edit, delete, manage users)
- * - Editor: Can input data, cannot edit/delete existing data
- * - Viewer: View only, can change time period for comparison
- */
-
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react';
-
-export type UserRole = 'admin' | 'editor' | 'viewer';
-
-export interface RoleUser {
-  name: string;
-  role: UserRole;
-}
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import type { SessionUser, UserRole } from "@shared/auth";
+import {
+  clearCachedAuthState,
+  fetchCurrentSession,
+  loginWithPassword,
+  logoutSession,
+} from "@/lib/api";
 
 interface RoleContextType {
-  user: RoleUser;
-  setUser: (user: RoleUser) => void;
-  canView: boolean;       // All roles
-  canInput: boolean;      // Admin + Editor
-  canEdit: boolean;       // Admin only
-  canDelete: boolean;     // Admin only
-  canManageUsers: boolean; // Admin only
-  logout: () => void;
-}
-
-const ROLE_STORAGE_KEY = 'foxscore-ua-role';
-
-const defaultUser: RoleUser = { name: 'Guest', role: 'viewer' };
-
-function loadUser(): RoleUser {
-  try {
-    const stored = localStorage.getItem(ROLE_STORAGE_KEY);
-    if (stored) return JSON.parse(stored);
-  } catch {}
-  return defaultUser;
+  user: SessionUser | null;
+  loading: boolean;
+  isAuthenticated: boolean;
+  canView: boolean;
+  canInput: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+  canManageUsers: boolean;
+  login: (username: string, password: string) => Promise<void>;
+  logout: () => Promise<void>;
+  refreshSession: () => Promise<void>;
 }
 
 const RoleContext = createContext<RoleContextType | undefined>(undefined);
 
+function canInputByRole(role: UserRole | undefined): boolean {
+  return role === "admin" || role === "editor";
+}
+
+function canEditByRole(role: UserRole | undefined): boolean {
+  return role === "admin";
+}
+
 export function RoleProvider({ children }: { children: ReactNode }) {
-  const [user, setUserState] = useState<RoleUser>(loadUser);
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [loading, setLoading] = useState(true);
 
-  const setUser = useCallback((u: RoleUser) => {
-    setUserState(u);
-    localStorage.setItem(ROLE_STORAGE_KEY, JSON.stringify(u));
+  const refreshSession = useCallback(async () => {
+    try {
+      const payload = await fetchCurrentSession();
+      setUser(payload.user);
+    } catch {
+      clearCachedAuthState();
+      setUser(null);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  const logout = useCallback(() => {
-    setUserState(defaultUser);
-    localStorage.removeItem(ROLE_STORAGE_KEY);
+  useEffect(() => {
+    refreshSession();
+  }, [refreshSession]);
+
+  const login = useCallback(async (username: string, password: string) => {
+    const payload = await loginWithPassword(username, password);
+    setUser(payload.user);
   }, []);
 
-  const value: RoleContextType = {
-    user,
-    setUser,
-    canView: true,
-    canInput: user.role === 'admin' || user.role === 'editor',
-    canEdit: user.role === 'admin',
-    canDelete: user.role === 'admin',
-    canManageUsers: user.role === 'admin',
-    logout,
-  };
+  const logout = useCallback(async () => {
+    try {
+      await logoutSession();
+    } finally {
+      clearCachedAuthState();
+      setUser(null);
+    }
+  }, []);
+
+  const value = useMemo<RoleContextType>(() => {
+    const role = user?.role;
+    return {
+      user,
+      loading,
+      isAuthenticated: !!user,
+      canView: !!user,
+      canInput: canInputByRole(role),
+      canEdit: canEditByRole(role),
+      canDelete: canEditByRole(role),
+      canManageUsers: canEditByRole(role),
+      login,
+      logout,
+      refreshSession,
+    };
+  }, [user, loading, login, logout, refreshSession]);
 
   return <RoleContext.Provider value={value}>{children}</RoleContext.Provider>;
 }
 
 export function useRole() {
   const ctx = useContext(RoleContext);
-  if (!ctx) throw new Error('useRole must be used within RoleProvider');
+  if (!ctx) {
+    throw new Error("useRole must be used within RoleProvider");
+  }
   return ctx;
 }
 
-// Role labels for UI
+export { type UserRole };
+
 export const ROLE_LABELS: Record<UserRole, { vi: string; zh: string }> = {
-  admin: { vi: 'Admin (Toàn quyền)', zh: 'Admin（全权限）' },
-  editor: { vi: 'Biên tập viên (Nhập liệu)', zh: '编辑（录入数据）' },
-  viewer: { vi: 'Người xem (Chỉ xem)', zh: '查看者（仅查看）' },
+  admin: { vi: "Admin (Toan quyen)", zh: "Admin (quan xian)" },
+  editor: { vi: "Bien tap vien", zh: "Bian ji" },
+  viewer: { vi: "Nguoi xem", zh: "Cha kan zhe" },
 };

@@ -5,8 +5,9 @@ import { Route, Switch } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import { LanguageProvider } from "./contexts/LanguageContext";
-import { RoleProvider } from "./contexts/RoleContext";
+import { RoleProvider, useRole } from "./contexts/RoleContext";
 import Home from "./pages/Home";
+import Login from "./pages/Login";
 
 function Router() {
   return (
@@ -18,6 +19,24 @@ function Router() {
   );
 }
 
+function AuthGate() {
+  const { loading, isAuthenticated } = useRole();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center text-sm text-muted-foreground">
+        Loading session...
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return <Login />;
+  }
+
+  return <Router />;
+}
+
 function App() {
   return (
     <ErrorBoundary>
@@ -26,7 +45,7 @@ function App() {
           <RoleProvider>
             <TooltipProvider>
               <Toaster />
-              <Router />
+              <AuthGate />
             </TooltipProvider>
           </RoleProvider>
         </LanguageProvider>

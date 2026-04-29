@@ -13,14 +13,14 @@
  * - NReg % = NReg / sum(DAU)
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { useRole, ROLE_LABELS, type UserRole } from '@/contexts/RoleContext';
-import { Sun, Moon, BarChart3, Database, LineChart, Layers, Upload, Calendar, RefreshCw, TrendingUp, TrendingDown, Minus, FileSpreadsheet, Globe, Shield, User, UserPen } from 'lucide-react';
+import { useRole, ROLE_LABELS } from '@/contexts/RoleContext';
+import { Sun, Moon, BarChart3, Database, LineChart, Layers, Upload, Calendar, RefreshCw, TrendingUp, TrendingDown, Minus, FileSpreadsheet, Globe, Shield, User } from 'lucide-react';
 import { BarChart, Bar, LineChart as RLineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import {
-  loadData, saveData, resetData, fmt, fmtShort, dateFmt, dateFmtFull,
+  loadData, fmt, fmtShort, dateFmt, dateFmtFull,
   getWeekRange, getPrevWeekRange, getMonthRange, getPrevMonthRange, inRange,
   aggregateForRange, getDailyFB, getDailyTT, getDailyASA, getDailyGG, getDailyBackend,
   parseCSV, parseNum, parseDateStr, detectPlatformType,
@@ -28,6 +28,7 @@ import {
   PLATFORM_COLORS, MONTHS_VI,
   type AppData, type DateRange, type PlatformFilter, type AggregatedMetrics
 } from '@/lib/store';
+import { fetchDashboardData, saveDashboardData, resetDashboardData, subscribeDataUpdates } from '@/lib/api';
 import type { Locale } from '@/lib/i18n';
 import { LOCALE_LABELS } from '@/lib/i18n';
 
@@ -65,8 +66,7 @@ const KPICard = ({ label, value, prevValue, format = 'number' as const, inverse 
 export default function Home() {
   const { theme, toggleTheme } = useTheme();
   const { locale, t, setLocale, toggleLocale } = useLanguage();
-  const { user, setUser, canInput, canEdit } = useRole();
-  const [showRoleMenu, setShowRoleMenu] = useState(false);
+  const { user, logout, canInput, canEdit } = useRole();
   const [tab, setTab] = useState(0);
   const [mode, setMode] = useState<'week' | 'month' | 'custom'>('week');
   const [refDate, setRefDate] = useState('2026-04-26');
@@ -83,6 +83,8 @@ export default function Home() {
   const [inputMode, setInputMode] = useState<'manual' | 'csv'>('manual');
   const [entryDate, setEntryDate] = useState('2026-04-26');
   const [saveMsg, setSaveMsg] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const isRealtimeSyncingRef = useRef(false);
 
   // Tab config using i18n
   const TABS = useMemo(() => [
@@ -102,15 +104,80 @@ export default function Home() {
   });
   const [mf, setMf] = useState(emptyForm());
 
+  const refreshDataFromServer = useCallback(async (syncDates: boolean): Promise<boolean> => {
+    try {
+      const remoteData = await fetchDashboardData();
+      setData(remoteData);
+      if (syncDates) {
+        const lastDate = getLastDataDate(remoteData);
+        setRefDate(lastDate);
+        setEntryDate(lastDate);
+      }
+      setSaveError('');
+      return true;
+    } catch {
+      if (syncDates) {
+        const fallbackData = loadData();
+        setData(fallbackData);
+        const lastDate = getLastDataDate(fallbackData);
+        setRefDate(lastDate);
+        setEntryDate(lastDate);
+      }
+      return false;
+    }
+  }, []);
+
   // Load data
   useEffect(() => {
-    const d = loadData();
-    setData(d);
-    const lastDate = getLastDataDate(d);
-    setRefDate(lastDate);
-    setEntryDate(lastDate);
-    setLoading(false);
+    let active = true;
+    (async () => {
+      const ok = await refreshDataFromServer(true);
+      if (!ok && active) {
+        setSaveError('Khong the tai du lieu tu server, dang dung du lieu local');
+      }
+      if (active) {
+        setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [refreshDataFromServer]);
+
+  const persistData = useCallback(async (nextData: AppData): Promise<boolean> => {
+    try {
+      const saved = await saveDashboardData(nextData);
+      setData(saved);
+      setSaveError('');
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Khong the luu du lieu';
+      setSaveError(message);
+      return false;
+    }
   }, []);
+
+  useEffect(() => {
+    if (!user) {
+      return;
+    }
+
+    const unsubscribe = subscribeDataUpdates(async () => {
+      if (isRealtimeSyncingRef.current) {
+        return;
+      }
+      isRealtimeSyncingRef.current = true;
+      try {
+        await refreshDataFromServer(false);
+      } finally {
+        isRealtimeSyncingRef.current = false;
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [user, refreshDataFromServer]);
 
   // Load day data for manual form
   const loadDayData = useCallback((d: string) => {
@@ -152,7 +219,7 @@ export default function Home() {
     });
   };
 
-  const handleSaveManual = () => {
+  const handleSaveManual = async () => {
     const d = entryDate;
     const newData = JSON.parse(JSON.stringify(data)) as AppData;
 
@@ -193,10 +260,11 @@ export default function Home() {
       else newData.gg.push(row);
     });
 
-    setData(newData);
-    saveData(newData);
-    setSaveMsg(t.dataSaved);
-    setTimeout(() => setSaveMsg(''), 3000);
+    const success = await persistData(newData);
+    if (success) {
+      setSaveMsg(t.dataSaved);
+      setTimeout(() => setSaveMsg(''), 3000);
+    }
   };
 
   // CSV Upload
@@ -204,7 +272,7 @@ export default function Home() {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = (ev) => {
+    reader.onload = async (ev) => {
       const text = ev.target?.result as string;
       const rows = parseCSV(text);
       if (!rows.length) { setUploadStatus('No data found'); return; }
@@ -312,9 +380,12 @@ export default function Home() {
         });
       }
 
-      setData(newData);
-      saveData(newData);
-      setUploadStatus(`${type}: ${t.imported} ${count} ${t.rows} ${t.success}`);
+      const success = await persistData(newData);
+      if (success) {
+        setUploadStatus(`${type}: ${t.imported} ${count} ${t.rows} ${t.success}`);
+      } else {
+        setUploadStatus(`Khong the luu du lieu ${type}`);
+      }
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -468,6 +539,8 @@ export default function Home() {
     </div>
   );
 
+  if (!user) return null;
+
   // ===== HELPER: Overview table row =====
   const renderOverviewRow = (label: string, andVal: number, iosVal: number, totalVal: number, format: 'number' | 'currency' | 'percent' | 'decimal' = 'number', highlight = false) => (
     <tr className={`border-b border-border/30 hover:bg-accent/20 transition-colors ${highlight ? 'bg-primary/5 font-semibold' : ''}`}>
@@ -504,26 +577,10 @@ export default function Home() {
           </nav>
 
           <div className="flex items-center gap-2">
-            {/* Role selector */}
-            <div className="relative">
-              <button onClick={() => setShowRoleMenu(!showRoleMenu)}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg hover:bg-accent transition-colors text-xs font-medium"
-                style={{ color: user.role === 'admin' ? '#EF4444' : user.role === 'editor' ? '#F59E0B' : '#6B7280' }}>
-                {user.role === 'admin' ? <Shield size={15} /> : user.role === 'editor' ? <UserPen size={15} /> : <User size={15} />}
-                <span className="hidden sm:inline">{user.name}</span>
-              </button>
-              {showRoleMenu && (
-                <div className="absolute right-0 top-full mt-1 bg-popover border border-border rounded-lg shadow-xl p-2 min-w-[200px] z-[100]">
-                  <div className="text-xs text-muted-foreground px-2 py-1 mb-1">Vai trò / Role</div>
-                  {(['admin', 'editor', 'viewer'] as UserRole[]).map(role => (
-                    <button key={role} onClick={() => { setUser({ name: role === 'admin' ? 'Admin' : role === 'editor' ? 'Editor' : 'Viewer', role }); setShowRoleMenu(false); }}
-                      className={`w-full text-left px-3 py-2 rounded-md text-sm flex items-center gap-2 transition-colors ${user.role === role ? 'bg-primary/10 text-primary' : 'hover:bg-accent text-foreground'}`}>
-                      {role === 'admin' ? <Shield size={14} /> : role === 'editor' ? <UserPen size={14} /> : <User size={14} />}
-                      {ROLE_LABELS[role][locale === 'vi' ? 'vi' : 'zh']}
-                    </button>
-                  ))}
-                </div>
-              )}
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-accent text-xs font-medium">
+              {user.role === 'admin' ? <Shield size={15} className="text-red-400" /> : <User size={15} className="text-muted-foreground" />}
+              <span className="hidden sm:inline text-foreground">{user.name}</span>
+              <span className="hidden md:inline text-muted-foreground">({ROLE_LABELS[user.role][locale === 'vi' ? 'vi' : 'zh']})</span>
             </div>
 
             {/* Language Toggle */}
@@ -534,10 +591,13 @@ export default function Home() {
             <button onClick={toggleTheme} className="p-2 rounded-lg hover:bg-accent transition-colors text-muted-foreground hover:text-foreground">
               {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
             </button>
-            {canEdit && <button onClick={() => { if (confirm(t.resetConfirm)) { const d = resetData(); setData(d); } }}
+            {canEdit && <button onClick={async () => { if (confirm(t.resetConfirm)) { try { const d = await resetDashboardData(); setData(d); setSaveError(''); } catch (error) { setSaveError(error instanceof Error ? error.message : 'Khong the reset du lieu'); } } }}
               className="p-2 rounded-lg hover:bg-accent transition-colors text-muted-foreground hover:text-foreground" title={t.resetData}>
               <RefreshCw size={18} />
             </button>}
+            <button onClick={() => logout()} className="px-2.5 py-1.5 rounded-lg hover:bg-accent transition-colors text-muted-foreground hover:text-foreground text-xs font-medium">
+              Logout
+            </button>
           </div>
         </div>
 
@@ -554,6 +614,11 @@ export default function Home() {
       </header>
 
       <main className="container py-6">
+        {saveError && (
+          <div className="mb-4 px-4 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm">
+            {saveError}
+          </div>
+        )}
         {/* ===== TAB 0: DASHBOARD ===== */}
         {tab === 0 && (
           <div className="space-y-6">
